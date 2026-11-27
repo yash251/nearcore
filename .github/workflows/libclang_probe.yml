@@ -1,0 +1,76 @@
+name: libclang probe
+
+# Throwaway experiment, not meant to be merged. It checks whether the Warp
+# runners can build librocksdb-sys (whose build script runs bindgen) without
+# the apt-get install in .github/actions/install-clang.
+#
+# On Linux bindgen links libclang at build time, and clang-sys only accepts
+# unversioned files for that (libclang.so, libclang-18.so). The runner images
+# seem to ship only the versioned runtime library (libclang.so.1), and the
+# unversioned names come from libclang-18-dev.
+#
+# Triggered by pushing this branch, so that no other workflow runs with it.
+
+on:
+  push:
+    branches:
+      - waclaw/libclang-probe
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: "libclang probe (${{ matrix.os }}, ${{ matrix.variant }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # All Linux runner labels that use install-clang today.
+        os:
+          - warp-ubuntu-2404-x64-8x
+          - warp-ubuntu-2404-x64-16x
+          - warp-ubuntu-2404-arm64-16x
+        variant:
+          # Nothing installed, build as CI does today. Expected to fail.
+          - none
+          # Nothing installed, but bindgen loads libclang at runtime, as it
+          # already does on macOS. That also accepts versioned files.
+          - bindgen-runtime
+          # Nothing installed, but an unversioned libclang.so symlink to the
+          # preinstalled versioned library, passed via LIBCLANG_PATH.
+          - symlink
+          # Control: today's setup.
+          - install-clang
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Show the preinstalled clang and LLVM
+        run: |
+          uname -m
+          grep PRETTY_NAME /etc/os-release
+          dpkg-query -W -f='${Package} ${Version}\n' | grep -E 'clang|llvm' || echo "no clang or llvm packages"
+          ls -l /usr/lib/llvm-*/lib/libclang* /usr/lib/*-linux-gnu/libclang* 2>/dev/null || echo "no libclang files"
+          ls -d /usr/lib/llvm-*/lib/clang/*/include 2>/dev/null || echo "no clang resource headers"
+          command -v clang clang-18 llvm-config llvm-config-18 || true
+
+      - if: matrix.variant == 'install-clang'
+        uses: ./.github/actions/install-clang
+
+      - if: matrix.variant == 'symlink'
+        name: Link an unversioned libclang.so
+        run: |
+          lib=$(ls /usr/lib/llvm-*/lib/libclang.so.1 | sort -V | tail -n 1)
+          mkdir -p "$RUNNER_TEMP/libclang"
+          ln -s "$lib" "$RUNNER_TEMP/libclang/libclang.so"
+          ls -l "$RUNNER_TEMP/libclang"
+          echo "LIBCLANG_PATH=$RUNNER_TEMP/libclang" >> "$GITHUB_ENV"
+
+      - if: matrix.variant != 'bindgen-runtime'
+        run: cargo check --locked -p near-store
+
+      - if: matrix.variant == 'bindgen-runtime'
+        run: cargo check --locked -p near-store --features rocksdb/bindgen-runtime
